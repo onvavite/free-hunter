@@ -1,0 +1,14 @@
+# Secrets — ne jamais committer
+.env
+.env.*
+*.pem
+*.key
+
+# État local de l'agent (trouvailles déjà vues, derniers résumés)
+data/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
