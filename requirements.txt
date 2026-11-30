@@ -1,0 +1,3 @@
+# Free Hunter — aucune dépendance.
+# Python 3.10+ stdlib uniquement (urllib, http.server, xml, json).
+# Rien à installer : python3 agent.py suffit.
