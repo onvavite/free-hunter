@@ -17,8 +17,9 @@ Fonctionnement
   Sans clé : mode règles/regex (résumé extractif), l'agent fonctionne
   quand même en démo.
 * Connecteur Sprites : Tavily (recherche web / extraction, connecteur réel
-  Fly.io Sprites — changelog Fly.io, batch nov. 2026). L'agent appelle
-  l'URL de passerelle du connecteur via SPRITES_TAVILY_URL ; c'est la
+  Fly.io Sprites — changelog Fly.io, batch nov. 2026) ou GitHub (recherche
+  de dépôts via la passerelle). L'agent appelle l'URL de passerelle du
+  connecteur via SPRITES_TAVILY_URL ou SPRITES_GITHUB_URL ; c'est la
   passerelle Fly qui injecte les identifiants — aucune clé dans le code.
   Sans connecteur configuré, l'enrichissement est ignoré et /health
   l'indique ("connector": "not_configured"). Point d'extension générique :
@@ -62,7 +63,11 @@ TOKENLAB_BASE = os.environ.get("AMD_TOKENLAB_BASE_URL", "https://api.tokenlab.am
 TOKENLAB_MODEL = os.environ.get("AMD_TOKENLAB_MODEL", "DeepSeek-V4.1-Flash")
 # Connecteur Sprites (Tavily par défaut ; passerelle Fly injecte les identifiants).
 TAVILY_URL = os.environ.get("SPRITES_TAVILY_URL", "")
-CONNECTOR_KIND = os.environ.get("SPRITES_CONNECTOR_KIND", "tavily" if TAVILY_URL else "")
+# Connecteur Sprites GitHub (recherche de dépôts via la passerelle Fly).
+GITHUB_URL = os.environ.get("SPRITES_GITHUB_URL", "")
+CONNECTOR_KIND = os.environ.get(
+    "SPRITES_CONNECTOR_KIND",
+    "tavily" if TAVILY_URL else ("github" if GITHUB_URL else ""))
 
 os.makedirs(DATA_DIR, exist_ok=True)
 SEEN_FILE = os.path.join(DATA_DIR, "seen.json")
@@ -258,30 +263,48 @@ def summarize(item, matched):
 # --- enrichissement via connecteur Sprites (optionnel) ----------------------
 def enrich_via_connector(finding):
     """
-    Enrichissement optionnel via le connecteur Sprites Tavily :
-    recherche web du titre pour confirmer la deadline / les limites du gratuit.
-    L'URL est celle de la passerelle Fly (SPRITES_TAVILY_URL) : la passerelle
-    injecte les identifiants, l'agent n'envoie et ne stocke AUCUNE clé.
+    Enrichissement optionnel via un connecteur Sprites.
+    Tavily : recherche web du titre pour confirmer la deadline / les limites.
+    GitHub : recherche de dépôts liés au titre (premier résultat, description).
+    L'URL est celle de la passerelle Fly : la passerelle injecte les
+    identifiants, l'agent n'envoie et ne stocke AUCUNE clé.
     Sans connecteur configuré : no-op, l'agent reste pleinement fonctionnel.
     """
-    if not TAVILY_URL:
-        return None
-    try:
-        payload = json.dumps({
-            "query": finding["title"] + " free tier",
-            "max_results": 3,
-        }).encode("utf-8")
-        req = urllib.request.Request(
-            TAVILY_URL, data=payload,
-            headers={"Content-Type": "application/json"}, method="POST")
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            data = json.loads(resp.read())
-        results = data.get("results", data if isinstance(data, list) else [])
-        if results:
-            top = results[0]
-            return clean(top.get("content", top.get("snippet", "")))[:300]
-    except Exception as exc:  # noqa: BLE001 — enrichissement non bloquant
-        log(f"Enrichissement connecteur ignoré : {type(exc).__name__}")
+    if TAVILY_URL:
+        try:
+            payload = json.dumps({
+                "query": finding["title"] + " free tier",
+                "max_results": 3,
+            }).encode("utf-8")
+            req = urllib.request.Request(
+                TAVILY_URL, data=payload,
+                headers={"Content-Type": "application/json"}, method="POST")
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                data = json.loads(resp.read())
+            results = data.get("results", data if isinstance(data, list) else [])
+            if results:
+                top = results[0]
+                return clean(top.get("content", top.get("snippet", "")))[:300]
+        except Exception as exc:  # noqa: BLE001 — enrichissement non bloquant
+            log(f"Enrichissement connecteur ignoré : {type(exc).__name__}")
+            return None
+    if GITHUB_URL:
+        try:
+            from urllib.parse import quote_plus
+            url = (GITHUB_URL.rstrip("/") + "/search/repositories?q="
+                   + quote_plus(finding["title"] + " free")
+                   + "&per_page=3&sort=stars&order=desc")
+            req = urllib.request.Request(
+                url, headers={"Accept": "application/vnd.github+json"})
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                data = json.loads(resp.read())
+            items = data.get("items", [])
+            if items:
+                top = items[0]
+                desc = clean(top.get("description") or "")[:240]
+                return f"{top.get('full_name', '')} — {desc} ({top.get('html_url', '')})"
+        except Exception as exc:  # noqa: BLE001 — enrichissement non bloquant
+            log(f"Enrichissement connecteur ignoré : {type(exc).__name__}")
     return None
 
 
@@ -325,7 +348,7 @@ def check_once():
     save_seen(seen)
     state["sources_ok"] = sources_ok
     state["last_check"] = datetime.now(timezone.utc).isoformat()
-    state["connector"] = CONNECTOR_KIND if TAVILY_URL else "not_configured"
+    state["connector"] = CONNECTOR_KIND if (TAVILY_URL or GITHUB_URL) else "not_configured"
     if new_findings:
         state["findings"] = new_findings + state["findings"]
         state["findings"] = state["findings"][:100]
@@ -413,9 +436,12 @@ def main():
         log("AMD_TOKENLAB_API_KEY présente -> mode TokenLab (DeepSeek-V4.1-Flash).")
     if TAVILY_URL:
         log(f"Connecteur Sprites configuré : {CONNECTOR_KIND} (URL passerelle, sans clé en code).")
+    elif GITHUB_URL:
+        log(f"Connecteur Sprites configuré : {CONNECTOR_KIND} (URL passerelle, sans clé en code).")
     else:
-        log("Aucun connecteur Sprites configuré (SPRITES_TAVILY_URL absent) -> "
-            "veille directe sur les sources publiques, enrichissement désactivé.")
+        log("Aucun connecteur Sprites configuré (ni SPRITES_TAVILY_URL ni "
+            "SPRITES_GITHUB_URL) -> veille directe sur les sources publiques, "
+            "enrichissement désactivé.")
     if once:
         check_once()
         print(json.dumps({"findings": state["findings"][:5]}, ensure_ascii=False, indent=2))
